@@ -7,13 +7,17 @@ use std::{
 use anybuf::Anybuf;
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{
-    AnyMsg, Binary, CanonicalAddr, Coin, CosmosMsg, Decimal, QuerierWrapper, StdError, StdResult,
-    Uint128,
+    AnyMsg, Binary, CanonicalAddr, Coin, CosmosMsg, Decimal, Deps, QuerierWrapper, StdError,
+    StdResult, Uint128,
 };
 use prost::{DecodeError, EncodeError, Message};
-use rujira_rs::proto::types::{
-    QueryNetworkRequest, QueryNetworkResponse, QueryQuoteSwapRequest, QueryQuoteSwapResponse,
-    QuoteFees as QuerySwapQuoteResponseFees,
+use rujira_rs::{
+    proto::types::{
+        QueryNetworkRequest, QueryNetworkResponse, QueryQuoteSwapRequest, QueryQuoteSwapResponse,
+        QuoteFees as QuerySwapQuoteResponseFees,
+    },
+    query::{Pool, PoolStatus},
+    Asset,
 };
 use thiserror::Error;
 
@@ -330,6 +334,144 @@ pub enum TryFromNetworkError {
     ParseInt(#[from] ParseIntError),
     #[error("{0}")]
     Query(#[from] QueryError),
+}
+
+/// The TOR (USD) price of the layer 1 asset behind `denom`, as reported by its
+/// THORChain pool.
+///
+/// Mirrors the rujira-rs pool oracle: a pool that is not `Available`, or whose
+/// trading is halted, has stopped tracking the market, so its price is rejected
+/// rather than acted upon. A zero price is rejected for the same reason.
+pub fn get_pool_price(deps: Deps, denom: &str) -> StdResult<Decimal> {
+    let layer_1_asset = Asset::from_denom(&denom.to_string())
+        .map_err(|e| StdError::generic_err(format!("Denom ({denom}) not a valid asset: {e}")))?
+        .to_layer_1();
+
+    let pool = Pool::load(deps.querier, &layer_1_asset).map_err(|e| {
+        StdError::generic_err(format!(
+            "Failed to load oracle price for {layer_1_asset}, error: {e}"
+        ))
+    })?;
+
+    if pool.status != PoolStatus::Available {
+        return Err(StdError::generic_err(format!(
+            "Oracle price for {layer_1_asset} is unavailable: pool status is {:?}",
+            pool.status
+        )));
+    }
+
+    if pool.trading_halted {
+        return Err(StdError::generic_err(format!(
+            "Oracle price for {layer_1_asset} is unavailable: pool trading is halted"
+        )));
+    }
+
+    if pool.asset_tor_price.is_zero() {
+        return Err(StdError::generic_err(format!(
+            "Oracle price for {layer_1_asset} is unavailable: pool price is zero"
+        )));
+    }
+
+    Ok(pool.asset_tor_price)
+}
+
+#[cfg(test)]
+mod get_pool_price_tests {
+    use std::str::FromStr;
+
+    use calc_rs_test::{
+        fixtures::{mock_pool, mock_pool_btc_with},
+        mocks::mock_dependencies_with_custom_grpc_querier,
+    };
+    use cosmwasm_std::{ContractResult, Decimal, StdResult, SystemResult};
+
+    use crate::thorchain::get_pool_price;
+
+    fn btc_price_for(
+        status: &'static str,
+        trading_halted: bool,
+        price: &'static str,
+    ) -> StdResult<Decimal> {
+        let mut deps = mock_dependencies_with_custom_grpc_querier();
+
+        deps.querier.with_grpc_handler(move |_| {
+            SystemResult::Ok(ContractResult::Ok(mock_pool_btc_with(
+                status,
+                trading_halted,
+                price,
+            )))
+        });
+
+        get_pool_price(deps.as_ref(), "btc-btc")
+    }
+
+    #[test]
+    fn returns_price_of_available_pool() {
+        assert_eq!(
+            btc_price_for("Available", false, "10010000000000").unwrap(),
+            Decimal::from_str("100100").unwrap()
+        );
+    }
+
+    #[test]
+    fn rejects_pool_that_is_not_available() {
+        for status in ["Staged", "Suspended", "UnknownPoolStatus"] {
+            let error = btc_price_for(status, false, "10010000000000")
+                .unwrap_err()
+                .to_string();
+
+            assert!(
+                error.contains("Oracle price for BTC.BTC is unavailable: pool status is"),
+                "Unexpected error for {status} pool: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_pool_with_trading_halted() {
+        assert_eq!(
+            btc_price_for("Available", true, "10010000000000")
+                .unwrap_err()
+                .to_string(),
+            "Generic error: Oracle price for BTC.BTC is unavailable: pool trading is halted"
+        );
+    }
+
+    #[test]
+    fn rejects_zero_price() {
+        assert_eq!(
+            btc_price_for("Available", false, "0")
+                .unwrap_err()
+                .to_string(),
+            "Generic error: Oracle price for BTC.BTC is unavailable: pool price is zero"
+        );
+    }
+
+    #[test]
+    fn rejects_denom_that_is_not_an_asset() {
+        let deps = mock_dependencies_with_custom_grpc_querier();
+
+        assert!(get_pool_price(deps.as_ref(), "not an asset")
+            .unwrap_err()
+            .to_string()
+            .contains("not a valid asset"));
+    }
+
+    #[test]
+    fn rejects_asset_without_a_pool() {
+        let mut deps = mock_dependencies_with_custom_grpc_querier();
+
+        deps.querier
+            .with_grpc_handler(|query| match mock_pool(query.data.clone()) {
+                Ok(pool) => SystemResult::Ok(ContractResult::Ok(pool)),
+                Err(e) => SystemResult::Ok(ContractResult::Err(e.to_string())),
+            });
+
+        assert!(get_pool_price(deps.as_ref(), "eth-eth")
+            .unwrap_err()
+            .to_string()
+            .contains("Failed to load oracle price for ETH.ETH"));
+    }
 }
 
 #[cfg(test)]

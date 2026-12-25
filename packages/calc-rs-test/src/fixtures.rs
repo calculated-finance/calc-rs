@@ -6,16 +6,21 @@ use rujira_rs::proto;
 use rujira_rs::proto::types::{QueryQuoteSwapResponse, QuoteFees};
 
 fn mock_pool_btc() -> Binary {
+    mock_pool_btc_with("Available", false, "10010000000000")
+}
+
+/// The BTC pool with the fields that decide whether its price can be trusted.
+pub fn mock_pool_btc_with(status: &str, trading_halted: bool, asset_tor_price: &str) -> Binary {
     let pool = proto::types::QueryPoolResponse {
         asset: "BTC.BTC".to_string(),
         short_code: "b".to_string(),
-        status: "Available".to_string(),
+        status: status.to_string(),
         decimals: 8,
         pending_inbound_asset: "156524579".to_string(),
         pending_inbound_rune: "0".to_string(),
         balance_asset: "68602648901".to_string(),
         balance_rune: "1172427071332399".to_string(),
-        asset_tor_price: "10010000000000".to_string(),
+        asset_tor_price: asset_tor_price.to_string(),
         pool_units: "613518358320559".to_string(),
         lp_units: "347866097255926".to_string(),
         synth_units: "265652261064633".to_string(),
@@ -27,7 +32,7 @@ fn mock_pool_btc() -> Binary {
         synth_mint_paused: false,
         synth_supply_remaining: "22913550433".to_string(),
         derived_depth_bps: "9639".to_string(),
-        trading_halted: false,
+        trading_halted,
     };
 
     let mut buf = Vec::new();

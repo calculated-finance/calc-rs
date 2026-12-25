@@ -76,6 +76,13 @@ impl FinRoute {
             route.minimum_receive_amount.denom.clone(),
         );
 
+        // FIN rejects swaps that consume the offer without returning anything.
+        if expected_amount_out.amount.is_zero() {
+            return Err(StdError::generic_err(
+                "Expected amount out is zero".to_string(),
+            ));
+        }
+
         if expected_amount_out.amount < route.minimum_receive_amount.amount {
             return Err(StdError::generic_err(format!(
                 "Expected amount out {} for swapping {} is less than minimum receive amount {}",
@@ -151,5 +158,59 @@ impl FinRoute {
         );
 
         Ok(swap_msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cosmwasm_std::{
+        testing::{mock_dependencies, mock_env},
+        to_json_binary, Addr, Coin, ContractResult, SystemResult, Uint128,
+    };
+    use rujira_rs::fin::SimulationResponse;
+
+    use crate::actions::swaps::{
+        fin::FinRoute,
+        swap::{Adjusted, SwapAmountAdjustment, SwapQuote, SwapRoute},
+    };
+
+    #[test]
+    fn test_validate_adjusted_with_zero_expected_amount_out_fails() {
+        let mut deps = mock_dependencies();
+        let env = mock_env();
+
+        let route = FinRoute {
+            pair_address: Addr::unchecked("pair_address"),
+        };
+
+        deps.querier.update_wasm(|_| {
+            SystemResult::Ok(ContractResult::Ok(
+                to_json_binary(&SimulationResponse {
+                    returned: Uint128::zero(),
+                    fee: Uint128::zero(),
+                })
+                .unwrap(),
+            ))
+        });
+
+        let result = route.clone().validate_adjusted(
+            deps.as_ref(),
+            &env,
+            SwapQuote {
+                swap_amount: Coin::new(1u128, "rune"),
+                // A zero minimum would otherwise let a zero return through.
+                minimum_receive_amount: Coin::new(0u128, "x/ruji"),
+                maximum_slippage_bps: 10_000,
+                adjustment: SwapAmountAdjustment::Fixed,
+                route: SwapRoute::Fin(route),
+                destination: env.contract.address.clone(),
+                state: Adjusted,
+            },
+        );
+
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Generic error: Expected amount out is zero"
+        );
     }
 }
