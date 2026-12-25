@@ -1,12 +1,8 @@
 use cosmwasm_schema::cw_serde;
 use cosmwasm_std::{Addr, Decimal, Deps, Env, StdError, StdResult};
-use rujira_rs::{
-    fin::{ConfigResponse, QueryMsg},
-    query::Pool,
-    Asset,
-};
+use rujira_rs::fin::{ConfigResponse, QueryMsg};
 
-use crate::rujira::get_mid_price;
+use crate::{rujira::get_mid_price, thorchain::get_pool_price};
 
 #[cw_serde]
 pub enum PriceSource {
@@ -48,8 +44,8 @@ impl AssetValueRatio {
                 }
             }
             PriceSource::Thorchain => {
-                fetch_l1_asset_price(deps, &self.numerator)?;
-                fetch_l1_asset_price(deps, &self.denominator)?;
+                get_pool_price(deps, &self.numerator)?;
+                get_pool_price(deps, &self.denominator)?;
             }
         }
 
@@ -92,16 +88,15 @@ impl AssetValueRatio {
                 }
             }
             PriceSource::Thorchain => {
-                let numerator_price = fetch_l1_asset_price(deps, &self.numerator)?;
-                let denominator_price = fetch_l1_asset_price(deps, &self.denominator)?;
+                let numerator_price = get_pool_price(deps, &self.numerator)?;
+                let denominator_price = get_pool_price(deps, &self.denominator)?;
 
                 numerator_price
                     .checked_div(denominator_price)
-                    .map_err(|_| {
+                    .map_err(|e| {
                         StdError::generic_err(format!(
-                        "Failed to calculate asset value ratio: L1 oracle price for '{}' is zero",
-                        self.denominator
-                    ))
+                            "Failed to calculate asset value ratio from L1 oracle prices: {e}"
+                        ))
                     })?
             }
         };
@@ -115,22 +110,6 @@ impl AssetValueRatio {
     }
 }
 
-fn fetch_l1_asset_price(deps: Deps, asset: &str) -> StdResult<Decimal> {
-    let layer_1_asset = Asset::from_denom(&asset.to_string())
-        .map_err(|e| {
-            StdError::generic_err(format!("'{asset}' is not a valid asset: {e}"))
-        })?
-        .to_layer_1();
-
-    Pool::load(deps.querier, &layer_1_asset)
-        .map_err(|e| {
-            StdError::generic_err(format!(
-                "Failed to load oracle price for {layer_1_asset}, error: {e}"
-            ))
-        })
-        .map(|pool| pool.asset_tor_price)
-}
-
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -139,9 +118,7 @@ mod tests {
     use cosmwasm_std::{
         from_json,
         testing::{mock_dependencies, mock_env},
-                        arb_market_makers: vec![],
         to_json_binary, Addr, Coin, ContractResult, Decimal, SystemResult, Uint128, WasmQuery,
-                        arb_commits: vec![],
     };
     use rujira_rs::fin::{BookItemResponse, BookResponse, ConfigResponse, Denoms, QueryMsg, Tick};
 
@@ -162,7 +139,9 @@ mod tests {
                         ),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(1),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -356,5 +335,66 @@ mod tests {
         }
         .is_satisfied(deps.as_ref(), &env)
         .unwrap());
+    }
+
+    #[test]
+    fn test_asset_ratio_with_thorchain_price_source_and_untrusted_pool_price_fails() {
+        use calc_rs_test::fixtures::mock_pool_btc_with;
+        use prost::Message;
+        use rujira_rs::proto::types::QueryPoolRequest;
+
+        let env = mock_env();
+
+        let untrusted_btc_pools = [
+            ("Available", true, "10010000000000"), // trading halted
+            ("Staged", false, "10010000000000"),
+            ("Suspended", false, "10010000000000"),
+            ("Available", false, "0"),
+        ];
+
+        for (status, trading_halted, asset_tor_price) in untrusted_btc_pools {
+            let mut deps = mock_dependencies_with_custom_grpc_querier();
+
+            // Only the BTC pool is untrusted, the USDC pool stays healthy
+            deps.querier.with_grpc_handler(move |query| {
+                let request = QueryPoolRequest::decode(query.data.as_slice()).unwrap();
+
+                SystemResult::Ok(ContractResult::Ok(match request.asset.as_str() {
+                    "BTC.BTC" => mock_pool_btc_with(status, trading_halted, asset_tor_price),
+                    _ => mock_pool(query.data.clone()).unwrap(),
+                }))
+            });
+
+            deps.querier.default.bank.update_balance(
+                &env.contract.address,
+                vec![
+                    Coin::new(200_000_u128, "eth-usdc"),
+                    Coin::new(1_u128, "btc-btc"),
+                ],
+            );
+
+            // The untrusted pool is rejected whichever side of the ratio it prices
+            for (numerator, denominator) in [("eth-usdc", "btc-btc"), ("btc-btc", "eth-usdc")] {
+                let condition = AssetValueRatio {
+                    numerator: numerator.to_string(),
+                    denominator: denominator.to_string(),
+                    ratio: Decimal::from_str("2").unwrap(),
+                    tolerance: Decimal::percent(10),
+                    oracle: PriceSource::Thorchain,
+                };
+
+                for error in [
+                    condition.is_satisfied(deps.as_ref(), &env).unwrap_err(),
+                    condition.validate(deps.as_ref()).unwrap_err(),
+                ] {
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("Oracle price for BTC.BTC is unavailable"),
+                        "Unexpected error for pool ({status}, {trading_halted}, {asset_tor_price}): {error}"
+                    );
+                }
+            }
+        }
     }
 }

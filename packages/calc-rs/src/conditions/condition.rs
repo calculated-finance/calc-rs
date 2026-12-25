@@ -6,7 +6,6 @@ use cosmwasm_std::{
 };
 use rujira_rs::{
     fin::{ConfigResponse, OrderResponse, Price, QueryMsg, Side},
-    query::Pool,
     Asset,
 };
 
@@ -19,6 +18,7 @@ use crate::{
     core::Amount,
     manager::{Affiliate, ManagerQueryMsg, Strategy, StrategyStatus},
     operation::{Operation, StatefulOperation},
+    thorchain::get_pool_price,
 };
 
 #[cw_serde]
@@ -113,21 +113,7 @@ impl Condition {
                 direction,
                 price,
             } => {
-                let layer_1_asset = Asset::from_denom(&asset)
-                    .map_err(|e| {
-                        StdError::generic_err(format!(
-                            "Denom ({asset}) not a valid asset: {e}"
-                        ))
-                    })?
-                    .to_layer_1();
-
-                let oracle_price = Pool::load(deps.querier, &layer_1_asset)
-                    .map_err(|e| {
-                        StdError::generic_err(format!(
-                            "Failed to load oracle price for {asset}, error: {e}"
-                        ))
-                    })?
-                    .asset_tor_price;
+                let oracle_price = get_pool_price(deps, asset)?;
 
                 match direction {
                     Direction::Above => oracle_price > *price,
@@ -361,9 +347,7 @@ mod conditions_tests {
     #[test]
     fn can_swap_check() {
         let mut deps = mock_dependencies();
-                        arb_market_makers: vec![],
         let env = mock_env();
-                        arb_commits: vec![],
 
         deps.querier.update_wasm(|query| {
             SystemResult::Ok(ContractResult::Ok(match query {
@@ -377,7 +361,9 @@ mod conditions_tests {
                         denoms: Denoms::new("rune", "x/ruji"),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(6),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -545,5 +531,120 @@ mod conditions_tests {
         }
         .is_satisfied(deps.as_ref(), &env)
         .unwrap());
+    }
+
+    fn oracle_price_condition(direction: Direction, price: &str) -> Condition {
+        Condition::OraclePrice {
+            asset: "btc-btc".to_string(),
+            direction,
+            price: Decimal::from_str(price).unwrap(),
+        }
+    }
+
+    fn deps_with_btc_pool(
+        status: &'static str,
+        trading_halted: bool,
+        asset_tor_price: &'static str,
+    ) -> cosmwasm_std::OwnedDeps<
+        cosmwasm_std::testing::MockStorage,
+        cosmwasm_std::testing::MockApi,
+        calc_rs_test::mocks::CustomMockQuerier,
+    > {
+        let mut deps = calc_rs_test::mocks::mock_dependencies_with_custom_grpc_querier();
+
+        deps.querier.with_grpc_handler(move |_| {
+            SystemResult::Ok(ContractResult::Ok(
+                calc_rs_test::fixtures::mock_pool_btc_with(status, trading_halted, asset_tor_price),
+            ))
+        });
+
+        deps
+    }
+
+    #[test]
+    fn oracle_price_check() {
+        // The BTC pool price is 100,100
+        let deps = deps_with_btc_pool("Available", false, "10010000000000");
+        let env = mock_env();
+
+        assert!(oracle_price_condition(Direction::Above, "100000")
+            .is_satisfied(deps.as_ref(), &env)
+            .unwrap());
+
+        assert!(!oracle_price_condition(Direction::Below, "100000")
+            .is_satisfied(deps.as_ref(), &env)
+            .unwrap());
+
+        assert!(!oracle_price_condition(Direction::Above, "200000")
+            .is_satisfied(deps.as_ref(), &env)
+            .unwrap());
+
+        assert!(oracle_price_condition(Direction::Below, "200000")
+            .is_satisfied(deps.as_ref(), &env)
+            .unwrap());
+
+        // Neither direction is satisfied at exactly the pool price
+        for direction in [Direction::Above, Direction::Below] {
+            assert!(!oracle_price_condition(direction, "100100")
+                .is_satisfied(deps.as_ref(), &env)
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn oracle_price_check_with_untrusted_pool_price_fails() {
+        let env = mock_env();
+
+        let untrusted_pools = [
+            ("Available", true, "10010000000000"), // trading halted
+            ("Staged", false, "10010000000000"),
+            ("Suspended", false, "10010000000000"),
+            ("Available", false, "0"), // would otherwise satisfy any Below condition
+        ];
+
+        for (status, trading_halted, asset_tor_price) in untrusted_pools {
+            let deps = deps_with_btc_pool(status, trading_halted, asset_tor_price);
+
+            for direction in [Direction::Above, Direction::Below] {
+                let error = oracle_price_condition(direction, "100000")
+                    .is_satisfied(deps.as_ref(), &env)
+                    .unwrap_err()
+                    .to_string();
+
+                assert!(
+                    error.contains("Oracle price for BTC.BTC is unavailable"),
+                    "Unexpected error for pool ({status}, {trading_halted}, {asset_tor_price}): {error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oracle_price_condition_node_with_untrusted_pool_price_takes_failure_branch() {
+        use crate::strategy::Node;
+
+        let env = mock_env();
+
+        // The pool price of 100,100 satisfies both conditions below when it can be trusted
+        let node_for = |direction: Direction, price: &str| Node::Condition {
+            condition: oracle_price_condition(direction, price),
+            index: 0,
+            on_success: Some(1),
+            on_failure: Some(2),
+        };
+
+        let trusted = deps_with_btc_pool("Available", false, "10010000000000");
+        let halted = deps_with_btc_pool("Available", true, "10010000000000");
+
+        for (direction, price) in [(Direction::Above, "100000"), (Direction::Below, "200000")] {
+            assert_eq!(
+                node_for(direction.clone(), price).next_index(trusted.as_ref(), &env),
+                Some(1)
+            );
+            assert_eq!(
+                node_for(direction, price).next_index(halted.as_ref(), &env),
+                Some(2)
+            );
+        }
     }
 }
