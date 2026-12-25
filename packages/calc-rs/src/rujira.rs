@@ -98,8 +98,8 @@ mod tests {
     use super::*;
 
     use cosmwasm_std::{
-        from_json, testing::mock_dependencies, to_json_binary, ContractResult, SystemResult,
-        WasmQuery,
+        from_json, testing::mock_dependencies, to_json_binary, Binary, ContractResult,
+        SystemResult, WasmQuery,
     };
     use rujira_rs::fin::{BookItemResponse, BookResponse, Denoms, Tick};
 
@@ -268,7 +268,9 @@ mod tests {
                         denoms: Denoms::new("rune", "x/ruji"),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(6),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -333,7 +335,9 @@ mod tests {
                         denoms: Denoms::new("rune", "x/ruji"),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(6),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -398,7 +402,9 @@ mod tests {
                         denoms: Denoms::new("rune", "x/ruji"),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(6),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -485,7 +491,9 @@ mod tests {
                         denoms: Denoms::new("rune", "x/ruji"),
                         oracles: None,
                         market_makers: vec![],
+                        arb_market_makers: vec![],
                         commits: vec![],
+                        arb_commits: vec![],
                         tick: Tick::new(10),
                         range_delta: Decimal::zero(),
                         range_min: Decimal::one(),
@@ -520,5 +528,85 @@ mod tests {
             .unwrap(),
             Decimal::from_str("1.333333333").unwrap()
         );
+    }
+
+    #[test]
+    fn test_get_price_with_fin_config_wire_formats_succeeds() {
+        // FIN 3.x config as returned by the mainnet BTC/USDC pair (v3.0.4):
+        // market makers are objects and the arb fields are present.
+        const FIN_V3_CONFIG: &str = r#"{
+            "denoms": ["btc-btc", "eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"],
+            "oracles": ["BTC", "USDC"],
+            "market_makers": [
+                {"addr": "thor1prh3ue5nd4he254eyg3vq4lxvzed65afp9prv9qvdl2cwfq6xcnqah3aet", "arb": false}
+            ],
+            "arb_market_makers": [
+                {"endblock": "thor1n5a08r0zvmqca39ka2tgwlkjy9ugalutk7fjpzptfppqcccnat2ska5t4g"}
+            ],
+            "commits": [],
+            "arb_commits": [],
+            "tick": 6,
+            "range_delta": "0.001",
+            "range_min": "1000",
+            "fee_taker": "0.0015",
+            "fee_maker": "0.00075",
+            "fee_range": "0.00025",
+            "fee_address": "thor1gm8q2gr25nzzsxzdp2mpja4hyvyhjlr4s6krcsgv2y953uu0js3qhwpus7"
+        }"#;
+
+        // FIN 2.x config: market makers are plain addresses and the arb fields are absent.
+        const FIN_V2_CONFIG: &str = r#"{
+            "denoms": ["btc-btc", "eth-usdc-0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"],
+            "oracles": ["BTC", "USDC"],
+            "market_makers": ["thor1n5a08r0zvmqca39ka2tgwlkjy9ugalutk7fjpzptfppqcccnat2ska5t4g"],
+            "commits": [],
+            "tick": 6,
+            "range_delta": "0.001",
+            "range_min": "1000",
+            "fee_taker": "0.0015",
+            "fee_maker": "0.00075",
+            "fee_range": "0.00025",
+            "fee_address": "thor1gm8q2gr25nzzsxzdp2mpja4hyvyhjlr4s6krcsgv2y953uu0js3qhwpus7"
+        }"#;
+
+        for config in [FIN_V3_CONFIG, FIN_V2_CONFIG] {
+            let mut deps = mock_dependencies();
+
+            deps.querier.update_wasm(move |query| {
+                SystemResult::Ok(ContractResult::Ok(match query {
+                    WasmQuery::Smart { msg, .. } => match from_json(msg).unwrap() {
+                        QueryMsg::Book { limit, .. } => to_json_binary(&BookResponse {
+                            base: vec![
+                                BookItemResponse {
+                                    price: Decimal::one(),
+                                    total: Uint128::new(30_000_000),
+                                };
+                                limit.unwrap() as usize
+                            ],
+                            quote: vec![
+                                BookItemResponse {
+                                    price: Decimal::one(),
+                                    total: Uint128::new(30_000_000),
+                                };
+                                limit.unwrap() as usize
+                            ],
+                        })
+                        .unwrap(),
+                        QueryMsg::Config {} => Binary::from(config.as_bytes()),
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                }))
+            });
+
+            for side in [Side::Base, Side::Quote] {
+                assert_eq!(
+                    get_side_price(deps.as_ref(), &Addr::unchecked("rujira-fin:pair"), &side)
+                        .unwrap(),
+                    Decimal::one(),
+                    "Failed to price {side:?} side with config {config}"
+                );
+            }
+        }
     }
 }

@@ -7,10 +7,15 @@ use calc_rs::{
     },
     strategy::{Node, StrategyConfig, StrategyExecuteMsg, StrategyQueryMsg},
 };
-use cosmwasm_std::{Addr, Coin, Decimal, StdError, Uint128};
+use cosmwasm_std::{
+    to_json_binary, Addr, Binary, Coin, Decimal, Deps, DepsMut, Empty, Env, MessageInfo, Response,
+    StdError, StdResult, Uint128,
+};
 use cw_multi_test::{error::AnyResult, AppResponse, BasicAppBuilder, ContractWrapper, Executor};
 use rujira_rs::fin::{
-    ConfigResponse, Denoms, ExecuteMsg, InstantiateMsg, OrdersResponse, Price, QueryMsg, Side, Tick,
+    market_maker::{MarketMakerQueryMsg, QuoteResponse},
+    ConfigResponse, ConfigUpdate, Denoms, ExecuteMsg, InstantiateMsg, MarketMakerConfig,
+    OrdersResponse, Price, QueryMsg, Side, SudoMsg, Tick,
 };
 
 use calc_rs::manager::StrategyStatus;
@@ -18,6 +23,40 @@ use calc_rs::manager::StrategyStatus;
 use calc_strategy::contract::{execute, instantiate, query, reply};
 
 use calc_rs_test::stargate::{RujiraApp, RujiraStargate};
+
+/// A FIN market maker that never quotes. Registering it on a pair with
+/// `arb: true` forces FIN 3.x to route every user `Swap`/`Order` through its
+/// pre-user arbitrage continuation (self-calls + replies) without changing the
+/// liquidity available to the user operation.
+fn silent_market_maker_instantiate(
+    _deps: DepsMut,
+    _env: Env,
+    _info: MessageInfo,
+    _msg: Empty,
+) -> StdResult<Response> {
+    Ok(Response::default())
+}
+
+fn silent_market_maker_execute(
+    _deps: DepsMut,
+    _env: Env,
+    _info: MessageInfo,
+    _msg: Empty,
+) -> StdResult<Response> {
+    Err(StdError::generic_err(
+        "silent market maker never quotes, so it must never be executed",
+    ))
+}
+
+fn silent_market_maker_query(
+    _deps: Deps,
+    _env: Env,
+    msg: MarketMakerQueryMsg,
+) -> StdResult<Binary> {
+    match msg {
+        MarketMakerQueryMsg::Quote(_) => to_json_binary(&Option::<QuoteResponse>::None),
+    }
+}
 
 pub struct CalcTestApp {
     pub app: RujiraApp,
@@ -36,11 +75,17 @@ impl CalcTestApp {
             .with_stargate(RujiraStargate::default())
             .build(|_, _, _| {});
 
-        let fin_code_id = app.store_code(Box::new(ContractWrapper::new(
-            rujira_fin::contract::execute,
-            rujira_fin::contract::instantiate,
-            rujira_fin::contract::query,
-        )));
+        // FIN 3.x resumes user operations through self-calls and replies, and
+        // is configured through sudo, so every entry point must be registered.
+        let fin_code_id = app.store_code(Box::new(
+            ContractWrapper::new(
+                rujira_fin::contract::execute,
+                rujira_fin::contract::instantiate,
+                rujira_fin::contract::query,
+            )
+            .with_reply(rujira_fin::contract::reply)
+            .with_sudo(rujira_fin::contract::sudo),
+        ));
 
         let manager_code_id = app.store_code(Box::new(ContractWrapper::new(
             calc_manager::contract::execute,
@@ -76,7 +121,9 @@ impl CalcTestApp {
                 &InstantiateMsg {
                     denoms: Denoms::new(base_denom, quote_denom),
                     market_makers: vec![],
+                    arb_market_makers: vec![],
                     commits: vec![],
+                    arb_commits: vec![],
                     oracles: None,
                     tick: Tick::new(6u8),
                     range_delta: Decimal::permille(50),
@@ -231,6 +278,48 @@ impl CalcTestApp {
             .unwrap();
 
         Ok(AppResponse::default())
+    }
+
+    /// Configures `pair_address` the way FIN 3.x pairs with an arb-enabled
+    /// market maker are configured: every user `Swap`/`Order` is deferred behind
+    /// FIN's pre-user arbitrage continuation instead of executing inline.
+    pub fn enable_fin_pre_user_arb(&mut self, pair_address: &Addr) -> Addr {
+        let maker_code_id = self.app.store_code(Box::new(ContractWrapper::new(
+            silent_market_maker_execute,
+            silent_market_maker_instantiate,
+            silent_market_maker_query,
+        )));
+
+        let maker_addr = self
+            .app
+            .instantiate_contract(
+                maker_code_id,
+                self.admin.clone(),
+                &Empty {},
+                &[],
+                "silent-market-maker",
+                None,
+            )
+            .unwrap();
+
+        self.app
+            .wasm_sudo(
+                pair_address.clone(),
+                &SudoMsg::UpdateConfig(ConfigUpdate {
+                    market_makers: Some(vec![MarketMakerConfig::new(maker_addr.as_str(), true)]),
+                    ..ConfigUpdate::default()
+                }),
+            )
+            .unwrap();
+
+        let market_makers = self.query_fin_config(pair_address).market_makers;
+
+        assert!(
+            market_makers.len() == 1 && market_makers[0].arb(),
+            "Expected a single arb-enabled market maker but found: {market_makers:#?}"
+        );
+
+        maker_addr
     }
 
     pub fn query_fin_config(&self, pair_address: &Addr) -> ConfigResponse {

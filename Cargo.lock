@@ -1206,9 +1206,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rujira-arb-kernel"
+version = "0.1.0"
+source = "git+https://gitlab.com/thorchain/rujira.git?rev=a93b11fc65d95ab448efd859e1617e2fd86affe8#a93b11fc65d95ab448efd859e1617e2fd86affe8"
+
+[[package]]
+name = "rujira-cosmos-kv"
+version = "0.1.0"
+source = "git+https://gitlab.com/thorchain/rujira.git?rev=a93b11fc65d95ab448efd859e1617e2fd86affe8#a93b11fc65d95ab448efd859e1617e2fd86affe8"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "prost 0.13.5",
+]
+
+[[package]]
 name = "rujira-fin"
-version = "2.2.1"
-source = "git+https://gitlab.com/thorchain/rujira.git?rev=94205b23ed8f0d2e3e5c6b304e5cf179558e126b#94205b23ed8f0d2e3e5c6b304e5cf179558e126b"
+version = "3.0.4"
+source = "git+https://gitlab.com/thorchain/rujira.git?rev=a93b11fc65d95ab448efd859e1617e2fd86affe8#a93b11fc65d95ab448efd859e1617e2fd86affe8"
 dependencies = [
  "cosmwasm-schema",
  "cosmwasm-std",
@@ -1216,16 +1231,34 @@ dependencies = [
  "cw-utils",
  "cw2",
  "itertools 0.14.0",
+ "prost 0.13.5",
+ "rujira-arb-kernel",
+ "rujira-cosmos-kv",
+ "rujira-native-pool",
  "rujira-rs",
  "schemars",
  "serde",
+ "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "rujira-native-pool"
+version = "0.1.0"
+source = "git+https://gitlab.com/thorchain/rujira.git?rev=a93b11fc65d95ab448efd859e1617e2fd86affe8#a93b11fc65d95ab448efd859e1617e2fd86affe8"
+dependencies = [
+ "cosmwasm-schema",
+ "cosmwasm-std",
+ "cw-storage-plus",
+ "prost 0.13.5",
+ "rujira-cosmos-kv",
+ "rujira-rs",
 ]
 
 [[package]]
 name = "rujira-rs"
 version = "0.0.2"
-source = "git+https://gitlab.com/thorchain/rujira.git?rev=94205b23ed8f0d2e3e5c6b304e5cf179558e126b#94205b23ed8f0d2e3e5c6b304e5cf179558e126b"
+source = "git+https://gitlab.com/thorchain/rujira.git?rev=a93b11fc65d95ab448efd859e1617e2fd86affe8#a93b11fc65d95ab448efd859e1617e2fd86affe8"
 dependencies = [
  "anybuf 0.5.2",
  "cosmos-sdk-proto",
@@ -1237,6 +1270,7 @@ dependencies = [
  "itertools 0.14.0",
  "postcard",
  "prost 0.13.5",
+ "rujira-arb-kernel",
  "schemars",
  "serde",
  "sha2",

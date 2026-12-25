@@ -361,7 +361,9 @@ mod conditions_tests {
     #[test]
     fn can_swap_check() {
         let mut deps = mock_dependencies();
+                        arb_market_makers: vec![],
         let env = mock_env();
+                        arb_commits: vec![],
 
         deps.querier.update_wasm(|query| {
             SystemResult::Ok(ContractResult::Ok(match query {

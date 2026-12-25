@@ -1391,7 +1391,7 @@ mod integration_tests {
         // New FIN crosses orders immediately on placement - the quote-side
         // liquidity (1B at 0.99 + dust) gets filled instantly, returning eth-usdc
         // to the strategy bank. Only the remaining rune becomes a resting order.
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
 
         strategy
@@ -1469,7 +1469,7 @@ mod integration_tests {
 
         // New FIN crosses immediately: ~1B quote filled at 0.99, returning eth-usdc to bank
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
 
         let strategy_address = strategy.strategy_addr.clone();
 
@@ -1522,7 +1522,7 @@ mod integration_tests {
 
         // New FIN crosses immediately: ~1B quote filled, returning eth-usdc to bank
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
 
         let strategy_address = strategy.strategy_addr.clone();
 
@@ -1575,7 +1575,7 @@ mod integration_tests {
 
         // New FIN crosses immediately: ~1B quote filled, returning eth-usdc to bank
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
 
         let strategy_address = strategy.strategy_addr.clone();
 
@@ -1890,7 +1890,7 @@ mod integration_tests {
 
         // New FIN crosses immediately: ~1B quote filled, returning eth-usdc to bank
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
 
         strategy
             .assert_strategy_fin_orders(
@@ -1933,7 +1933,7 @@ mod integration_tests {
 
         // New FIN crosses immediately: ~1B quote filled, returning eth-usdc to bank
         let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
-        let resting_amount = Uint128::new(8_989_898_983);
+        let resting_amount = Uint128::new(8_989_898_986);
 
         let strategy_address = strategy.strategy_addr.clone();
 
@@ -1975,6 +1975,142 @@ mod integration_tests {
                     crossed_return,
                 ],
             );
+    }
+
+    // FIN pre-user arbitrage tests
+    //
+    // FIN 3.x defers every user Swap/Order behind a pre-user arbitrage
+    // continuation (self-calls + replies, guarded by a re-entry lock) whenever
+    // the pair has an arb-enabled market maker. These tests assert our actions
+    // settle on that path exactly as they do when FIN executes them inline.
+
+    #[test]
+    fn test_execute_fin_swap_action_with_fin_pre_user_arb_enabled_executes() {
+        let mut harness = CalcTestApp::setup();
+        let fin_addr = harness.fin_addr.clone();
+        harness.enable_fin_pre_user_arb(&fin_addr);
+
+        let swap_action = default_swap_action_fin(&harness);
+        let receive_denom = swap_action.minimum_receive_amount.denom.clone();
+        let received = swap_action
+            .swap_amount
+            .amount
+            .mul_floor(Decimal::percent(99));
+
+        let mut strategy = StrategyBuilder::new(&mut harness)
+            .with_nodes(vec![Node::Action {
+                action: Action::Swap(swap_action.clone()),
+                index: 0,
+                next: None,
+            }])
+            .instantiate(&[swap_action.swap_amount.clone()]);
+
+        let strategy_address = strategy.strategy_addr.clone();
+
+        assert_eq!(
+            strategy.harness.query_balances(&strategy_address),
+            vec![Coin::new(received, receive_denom.clone())]
+        );
+
+        // A second swap only succeeds if FIN released its re-entry lock after the first.
+        strategy
+            .deposit(&[swap_action.swap_amount.clone()])
+            .execute();
+
+        assert_eq!(
+            strategy.harness.query_balances(&strategy_address),
+            vec![Coin::new(received + received, receive_denom)]
+        );
+    }
+
+    #[test]
+    fn test_limit_order_action_with_fin_pre_user_arb_enabled_sets_withdraws_and_resets() {
+        let mut harness = CalcTestApp::setup();
+        let fin_addr = harness.fin_addr.clone();
+        harness.enable_fin_pre_user_arb(&fin_addr);
+
+        let order_action = default_limit_order_action(&harness);
+        let starting_balance = Coin::new(1_000_000u128, order_action.bid_denom.clone());
+
+        let resting_order = vec![(
+            order_action.side.clone(),
+            Decimal::one(),          // price
+            starting_balance.amount, // offer
+            starting_balance.amount, // remaining
+            Uint128::zero(),         // filled
+        )];
+
+        let mut strategy = StrategyBuilder::new(&mut harness)
+            .with_nodes(vec![Node::Action {
+                action: Action::LimitOrder(order_action.clone()),
+                index: 0,
+                next: None,
+            }])
+            .instantiate(&[starting_balance.clone()]);
+
+        let strategy_address = strategy.strategy_addr.clone();
+
+        strategy
+            .assert_strategy_fin_orders(&order_action.pair_address, resting_order.clone())
+            .assert_address_balances(&strategy_address, &[])
+            .pause()
+            .assert_strategy_fin_orders(&order_action.pair_address, vec![]);
+
+        assert_eq!(
+            strategy.harness.query_balances(&strategy_address),
+            vec![starting_balance.clone()]
+        );
+
+        strategy
+            .resume()
+            .assert_strategy_fin_orders(&order_action.pair_address, resting_order)
+            .assert_address_balances(&strategy_address, &[]);
+    }
+
+    #[test]
+    fn test_crossing_limit_order_action_with_fin_pre_user_arb_enabled_fills_and_rests_remainder() {
+        let mut harness = CalcTestApp::setup();
+        let fin_addr = harness.fin_addr.clone();
+        harness.enable_fin_pre_user_arb(&fin_addr);
+
+        let order_action = FinLimitOrder {
+            strategy: PriceStrategy::Fixed(Decimal::percent(50)),
+            ..default_limit_order_action(&harness)
+        };
+
+        let starting_balance = Coin::new(10_000_000_000u128, order_action.bid_denom.clone());
+        let pair = harness.query_fin_config(&order_action.pair_address);
+
+        let mut strategy = StrategyBuilder::new(&mut harness)
+            .with_nodes(vec![Node::Action {
+                action: Action::LimitOrder(order_action.clone()),
+                index: 0,
+                next: None,
+            }])
+            .instantiate(&[starting_balance.clone()]);
+
+        // Identical to the inline path: the whole quote side is taken and the
+        // unconsumed rune rests as a limit order.
+        let crossed_return = Coin::new(1_000_000_003u128, pair.denoms.ask(&order_action.side));
+        let resting_amount = Uint128::new(8_989_898_986);
+
+        let strategy_address = strategy.strategy_addr.clone();
+
+        assert_eq!(
+            strategy.harness.query_balances(&strategy_address),
+            vec![crossed_return]
+        );
+
+        strategy.assert_strategy_fin_orders(
+            &order_action.pair_address,
+            vec![(
+                order_action.side.clone(),
+                Decimal::percent(50), // price
+                resting_amount,       // offer
+                resting_amount,       // remaining
+                Uint128::zero(),      // filled
+            )],
+        );
     }
 
     // Distribution Action tests

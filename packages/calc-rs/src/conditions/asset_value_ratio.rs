@@ -139,7 +139,9 @@ mod tests {
     use cosmwasm_std::{
         from_json,
         testing::{mock_dependencies, mock_env},
+                        arb_market_makers: vec![],
         to_json_binary, Addr, Coin, ContractResult, Decimal, SystemResult, Uint128, WasmQuery,
+                        arb_commits: vec![],
     };
     use rujira_rs::fin::{BookItemResponse, BookResponse, ConfigResponse, Denoms, QueryMsg, Tick};
 
